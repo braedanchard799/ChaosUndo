@@ -4,6 +4,10 @@ import json
 import time
 import math
 import shutil
+import winreg
+import threading
+import pystray
+import keyboard
 import customtkinter as ctk
 from tkinter import filedialog
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
@@ -17,6 +21,7 @@ APP_DATA_DIR = os.path.join(os.path.expanduser("~"), "ChaosUndo_Data")
 DEFAULT_WATCH = os.path.join(os.path.expanduser("~"), "Downloads")
 UNDO_BIN = os.path.join(APP_DATA_DIR, "_Undo_Bin")
 LOG_FILE = os.path.join(APP_DATA_DIR, "file_history.json")
+CONFIG_FILE = os.path.join(APP_DATA_DIR, "config.json")
 
 os.makedirs(APP_DATA_DIR, exist_ok=True)
 os.makedirs(UNDO_BIN, exist_ok=True)
@@ -24,10 +29,27 @@ if not os.path.exists(DEFAULT_WATCH):
     DEFAULT_WATCH = os.path.abspath("Test_Downloads")
     os.makedirs(DEFAULT_WATCH, exist_ok=True)
 
+PROTECTED_EXTS = (".exe", ".msi", ".iso")
+
 
 def resource_path(relative_path):
     base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
     return os.path.join(base, relative_path)
+
+
+def load_config():
+    if os.path.exists(CONFIG_FILE):
+        try:
+            with open(CONFIG_FILE, "r") as f:
+                return json.load(f)
+        except json.JSONDecodeError:
+            pass
+    return {"protect_installers": True, "watch_folder": DEFAULT_WATCH}
+
+
+def save_config(cfg):
+    with open(CONFIG_FILE, "w") as f:
+        json.dump(cfg, f, indent=2)
 
 
 def load_history():
@@ -43,6 +65,49 @@ def load_history():
 def save_history(history):
     with open(LOG_FILE, "w") as f:
         json.dump(history, f, indent=2)
+
+
+def auto_purge_old_bin(days=7):
+    """Deletes files in _Undo_Bin older than 7 days to save disk space."""
+    cutoff = time.time() - (days * 86400)
+    purged = 0
+    for name in os.listdir(UNDO_BIN):
+        path = os.path.join(UNDO_BIN, name)
+        try:
+            if os.path.isfile(path) and os.path.getmtime(path) < cutoff:
+                os.remove(path)
+                purged += 1
+        except OSError:
+            pass
+    return purged
+
+
+def is_startup_enabled():
+    try:
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", 0, winreg.KEY_READ)
+        winreg.QueryValueEx(key, "ChaosUndo")
+        winreg.CloseKey(key)
+        return True
+    except WindowsError:
+        return False
+
+
+def set_startup_enabled(enable):
+    key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
+    try:
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE)
+        if enable:
+            exe_path = f'"{sys.executable}"' if getattr(sys, "frozen", False) else f'"{sys.executable}" "{os.path.abspath(__file__)}"'
+            winreg.SetValueEx(key, "ChaosUndo", 0, winreg.REG_SZ, exe_path)
+        else:
+            try:
+                winreg.DeleteValue(key, "ChaosUndo")
+            except FileNotFoundError:
+                pass
+        winreg.CloseKey(key)
+        return True
+    except WindowsError:
+        return False
 
 
 def safe_move(src, dst):
@@ -63,6 +128,16 @@ def safe_move(src, dst):
                     os.remove(dst)
                 time.sleep(0.8)
     return False
+
+
+def create_tray_pil_image():
+    """Creates the glowing red icon for the Windows System Tray."""
+    img = Image.new("RGBA", (64, 64), (18, 10, 14, 255))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle([2, 2, 62, 62], radius=14, fill="#140a0e", outline="#ff2a2a", width=3)
+    d.arc([14, 14, 50, 50], start=45, end=315, fill="#ff3b3b", width=6)
+    d.polygon([(12, 26), (25, 14), (27, 29)], fill="#ff3b3b")
+    return img
 
 
 def create_clock_icon(size=18, color="#ff3b3b"):
@@ -110,7 +185,6 @@ def get_font(size, bold=False, italic=False):
 
 
 def build_neon_backdrop(width=1024, height=576, glow_intensity=1.0):
-    """Renders real blurred neon crimson halos behind every card and logo."""
     bg_file = resource_path("theme_bg.png")
     if os.path.exists(bg_file):
         base = Image.open(bg_file).convert("RGBA").resize((width, height), Image.LANCZOS)
@@ -123,42 +197,33 @@ def build_neon_backdrop(width=1024, height=576, glow_intensity=1.0):
         (32, 306, 992, 520),   # Activity Log Card
     ]
 
-    # --- LAYER 1: Real Gaussian Blur Neon Bloom ---
     bloom = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     b_draw = ImageDraw.Draw(bloom)
 
     alpha_outer = int(170 * glow_intensity)
     alpha_inner = int(220 * glow_intensity)
 
-    # Outer window neon frame glow
     b_draw.rounded_rectangle([3, 3, width - 3, height - 3], radius=14, outline=(255, 30, 30, alpha_outer), width=6)
 
-    # Logo neon halo
     lx, ly, lr = 58, 66, 28
     b_draw.arc([lx - lr, ly - lr, lx + lr, ly + lr], start=45, end=315, fill=(255, 35, 35, alpha_inner), width=12)
 
-    # Card neon halos
     for x1, y1, x2, y2 in cards:
         b_draw.rounded_rectangle([x1, y1, x2, y2], radius=12, outline=(255, 28, 28, alpha_inner), width=5)
 
-    # Tagline underglow
     b_draw.line([(34, 558), (275, 558)], fill=(255, 30, 30, alpha_outer), width=6)
 
-    # Apply Gaussian blur to create authentic light bleed
     soft_halo = bloom.filter(ImageFilter.GaussianBlur(14))
     tight_halo = bloom.filter(ImageFilter.GaussianBlur(4))
 
     base = Image.alpha_composite(base, soft_halo)
     base = Image.alpha_composite(base, tight_halo)
 
-    # --- LAYER 2: Crisp Foreground Glass Cards & Typography ---
     overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
 
-    # Crisp outer window neon trim
     draw.rounded_rectangle([1, 1, width - 2, height - 2], radius=14, outline="#ff2a2a", width=2)
 
-    # Logo + Brand Title
     draw.arc([lx - lr, ly - lr, lx + lr, ly + lr], start=45, end=315, fill="#ff3b3b", width=7)
     draw.polygon([(lx - 26, ly - 10), (lx - 10, ly - 24), (lx - 8, ly - 6)], fill="#ff3b3b")
     draw.ellipse([lx - 5, ly - 5, lx + 5, ly + 5], fill="#ff3b3b")
@@ -170,7 +235,6 @@ def build_neon_backdrop(width=1024, height=576, glow_intensity=1.0):
     draw.text((104 + chaos_w, 34), "Undo", font=f_title, fill="#ff3b3b")
     draw.text((106, 80), "Instant recovery for messy downloads, unzips, and accidental moves.", font=f_sub, fill="#e2e8f0")
 
-    # Glass cards with bright glowing crimson borders
     border_hex = "#ff3333" if glow_intensity > 0.85 else "#dc2626"
     for x1, y1, x2, y2 in cards:
         draw.rounded_rectangle([x1, y1, x2, y2], radius=12, fill=(13, 9, 13, 222), outline=border_hex, width=2)
@@ -194,7 +258,7 @@ def build_neon_backdrop(width=1024, height=576, glow_intensity=1.0):
     draw.text((34 + tag_w, 536), "RELAX.", font=f_tag, fill="#ff3b3b")
 
     draw.rounded_rectangle([926, 534, 992, 560], radius=6, fill=(18, 12, 16, 235), outline="#ff3333", width=1)
-    draw.text((938, 539), "v1.0.0", font=get_font(12, bold=True), fill="#f8fafc")
+    draw.text((938, 539), "v1.1.0", font=get_font(12, bold=True), fill="#f8fafc")
 
     combined = Image.alpha_composite(base, overlay).convert("RGB")
     return ctk.CTkImage(combined, size=(width, height))
@@ -228,7 +292,7 @@ class FileChaosHandler(FileSystemEventHandler):
         self.log_callback(f"Detected ({action}) — ", os.path.basename(abs_path), "file")
 
 
-class ChaosUndoGlowingApp(ctk.CTk):
+class ChaosUndoAppV110(ctk.CTk):
     def __init__(self):
         super().__init__()
         self.W, self.H = 1024, 576
@@ -237,17 +301,21 @@ class ChaosUndoGlowingApp(ctk.CTk):
         self.overrideredirect(True)
         self.configure(fg_color="#09090d")
 
-        self.watch_folder = DEFAULT_WATCH
+        self.config = load_config()
+        self.watch_folder = self.config.get("watch_folder", DEFAULT_WATCH)
+        if not os.path.exists(self.watch_folder):
+            self.watch_folder = DEFAULT_WATCH
+
         self.observer = None
+        self.tray_icon = None
         self._drag_x = 0
         self._drag_y = 0
         self._pulse_step = 0
 
-        # Pre-render 12 smooth breathing glow frames for 0% lag during animation
+        # Pre-render 12 smooth breathing glow frames
         self.glow_frames = []
         steps = 12
         for i in range(steps):
-            # Smooth sine wave between 0.55 and 1.15 intensity
             intensity = 0.85 + 0.30 * math.sin((2 * math.pi * i) / steps)
             self.glow_frames.append(build_neon_backdrop(self.W, self.H, intensity))
 
@@ -257,11 +325,11 @@ class ChaosUndoGlowingApp(ctk.CTk):
         self.bg_label.bind("<Button-1>", self._start_drag)
         self.bg_label.bind("<B1-Motion>", self._do_drag)
 
-        # Custom Glowing Top-Right Window Controls (—  □  ✕)
+        # Custom Glowing Top-Right Window Controls (—  □  ✕ -> Hides to Tray)
         ctrl_frame = ctk.CTkFrame(self, fg_color="transparent")
         ctrl_frame.place(x=905, y=8)
 
-        for symbol, cmd in [("—", self.iconify_window), ("□", lambda: None), ("✕", self.on_close)]:
+        for symbol, cmd in [("—", self.hide_to_tray), ("□", lambda: None), ("✕", self.hide_to_tray)]:
             ctk.CTkButton(
                 ctrl_frame, text=symbol, width=32, height=26, corner_radius=5,
                 fg_color="#1f0a0e", hover_color="#991b1b",
@@ -313,17 +381,17 @@ class ChaosUndoGlowingApp(ctk.CTk):
         self.trash_icon = create_trash_icon(15, "#ff3b3b")
 
         btn_specs = [
-            (46, 5, "Undo 5 Min"),
+            (46, 5, "Undo 5 Min (Ctrl+Shift+Z)"),
             (283, 15, "Undo 15 Min"),
             (520, 60, "Undo 1 Hour"),
         ]
         for x_pos, mins, label in btn_specs:
             ctk.CTkButton(
-                self, text=f"  {label}", image=self.clock_icon, compound="left",
+                self, text=f" {label}", image=self.clock_icon, compound="left",
                 width=225, height=42, corner_radius=8,
                 fg_color="#240d13", hover_color="#45121d",
                 border_width=2, border_color="#ef4444",
-                font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
+                font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
                 text_color="#ffffff",
                 command=lambda m=mins: self.run_undo(m)
             ).place(x=x_pos, y=244)
@@ -337,6 +405,23 @@ class ChaosUndoGlowingApp(ctk.CTk):
             text_color="#ffffff",
             command=self.open_undo_bin
         ).place(x=757, y=244)
+
+        # --- SETTINGS SWITCHES IN FOOTER BAR ---
+        self.protect_var = ctk.BooleanVar(value=self.config.get("protect_installers", True))
+        ctk.CTkSwitch(
+            self, text="Keep Installers (.exe/.msi/.iso)", variable=self.protect_var,
+            progress_color="#ef4444", button_color="#ffffff",
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            text_color="#cbd5e1", command=self.toggle_protect
+        ).place(x=340, y=536)
+
+        self.startup_var = ctk.BooleanVar(value=is_startup_enabled())
+        ctk.CTkSwitch(
+            self, text="Start with Windows", variable=self.startup_var,
+            progress_color="#22c55e", button_color="#ffffff",
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            text_color="#cbd5e1", command=self.toggle_startup
+        ).place(x=600, y=536)
 
         # --- CLEAR LOG BUTTON ---
         ctk.CTkButton(
@@ -364,20 +449,64 @@ class ChaosUndoGlowingApp(ctk.CTk):
         self.log_box.tag_config("file", foreground="#38bdf8")
         self.log_box.configure(state="disabled")
 
+        # Initialize System Tray, Global Hotkey & Watcher
+        self._setup_tray()
+        self._register_hotkey()
+        purged = auto_purge_old_bin(7)
+        if purged > 0:
+            self.write_log(f"Auto-purged {purged} old item(s) (>7 days) from ", "_Undo_Bin", "highlight")
         self.start_watcher()
         self._animate_glow()
 
-    def _animate_glow(self):
-        """Smoothly cycles the pre-rendered neon crimson halos."""
-        self._pulse_step = (self._pulse_step + 1) % len(self.glow_frames)
-        self.bg_label.configure(image=self.glow_frames[self._pulse_step])
+    def _setup_tray(self):
+        menu = pystray.Menu(
+            pystray.MenuItem("Open ChaosUndo", self.show_from_tray, default=True),
+            pystray.MenuItem("Undo Last 5 Mins", lambda: self.after(0, lambda: self.run_undo(5, notify=True))),
+            pystray.MenuItem("Open Undo Bin", lambda: self.open_undo_bin()),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Quit Completely", self.quit_app)
+        )
+        self.tray_icon = pystray.Icon("ChaosUndo", create_tray_pil_image(), "ChaosUndo v1.1.0", menu)
+        threading.Thread(target=self.tray_icon.run, daemon=True).start()
 
-        # Sync subtle emerald pulse on the Watching Active badge
-        if self._pulse_step in (2, 3, 4):
-            self.status_pill.configure(border_color="#4ade80")
+    def _register_hotkey(self):
+        try:
+            keyboard.add_hotkey("ctrl+shift+z", lambda: self.after(0, lambda: self.run_undo(5, notify=True)))
+            self.write_log("Global Hotkey active — Press ", "Ctrl + Shift + Z", "highlight")
+        except Exception:
+            pass
+
+    def hide_to_tray(self):
+        self.withdraw()
+        if self.tray_icon:
+            self.tray_icon.notify("ChaosUndo is still watching in the background. Right-click tray icon to open or quit.", "Minimized to System Tray")
+
+    def show_from_tray(self):
+        self.after(0, self.deiconify)
+
+    def toggle_protect(self):
+        self.config["protect_installers"] = self.protect_var.get()
+        save_config(self.config)
+        state = "ON" if self.protect_var.get() else "OFF"
+        self.write_log("Keep Installers Safe (.exe/.msi/.iso) — ", state, "highlight")
+
+    def toggle_startup(self):
+        enabled = self.startup_var.get()
+        if set_startup_enabled(enabled):
+            state = "Enabled" if enabled else "Disabled"
+            self.write_log("Start with Windows — ", state, "highlight")
         else:
-            self.status_pill.configure(border_color="#16a34a")
+            self.startup_var.set(not enabled)
+            self.write_log("Could not update Windows Startup registry.", "", "highlight")
 
+    def _animate_glow(self):
+        if self.state() != "withdrawn":
+            self._pulse_step = (self._pulse_step + 1) % len(self.glow_frames)
+            self.bg_label.configure(image=self.glow_frames[self._pulse_step])
+            if self._pulse_step in (2, 3, 4):
+                self.status_pill.configure(border_color="#4ade80")
+            else:
+                self.status_pill.configure(border_color="#16a34a")
         self.after(90, self._animate_glow)
 
     def _start_drag(self, event):
@@ -388,16 +517,6 @@ class ChaosUndoGlowingApp(ctk.CTk):
         x = self.winfo_x() + (event.x - self._drag_x)
         y = self.winfo_y() + (event.y - self._drag_y)
         self.geometry(f"+{x}+{y}")
-
-    def iconify_window(self):
-        self.overrideredirect(False)
-        self.iconify()
-        self.bind("<Map>", self._restore_frameless)
-
-    def _restore_frameless(self, event):
-        if self.state() == "normal":
-            self.overrideredirect(True)
-            self.unbind("<Map>")
 
     def write_log(self, msg, highlight_text="", tag="highlight"):
         timestamp = datetime.now().strftime("[%H:%M:%S]")
@@ -432,24 +551,32 @@ class ChaosUndoGlowingApp(ctk.CTk):
         chosen = filedialog.askdirectory(initialdir=self.watch_folder)
         if chosen:
             self.watch_folder = os.path.abspath(chosen)
+            self.config["watch_folder"] = self.watch_folder
+            save_config(self.config)
             self.folder_label.configure(text=f"  {self.watch_folder}")
             self.start_watcher()
 
     def open_undo_bin(self):
         os.startfile(UNDO_BIN)
 
-    def run_undo(self, minutes):
+    def run_undo(self, minutes, notify=False):
         history = load_history()
         cutoff = datetime.now() - timedelta(minutes=minutes)
         remaining = []
         undone_count = 0
         parent_dirs = set()
+        protect = self.protect_var.get()
 
         for entry in reversed(history):
             event_time = datetime.fromisoformat(entry["timestamp"])
             current_path = entry["current_path"]
 
             if event_time >= cutoff and os.path.exists(current_path):
+                if protect and current_path.lower().endswith(PROTECTED_EXTS):
+                    self.write_log("Protected installer kept — ", os.path.basename(current_path), "file")
+                    remaining.append(entry)
+                    continue
+
                 parent_dirs.add(os.path.dirname(current_path))
                 if entry["action"] == "moved" and entry["old_path"]:
                     os.makedirs(os.path.dirname(entry["old_path"]), exist_ok=True)
@@ -483,16 +610,27 @@ class ChaosUndoGlowingApp(ctk.CTk):
         save_history(remaining)
         self.write_log(f"Undo complete: {undone_count} item(s) recovered from last ", f"{minutes} mins", "highlight")
 
-    def on_close(self):
+        if notify and self.tray_icon:
+            self.tray_icon.notify(f"Cleaned up {undone_count} file(s) from the last {minutes} minutes.", "ChaosUndo Recovery")
+
+    def quit_app(self):
+        try:
+            keyboard.unhook_all_hotkeys()
+        except Exception:
+            pass
         if self.observer:
             self.observer.stop()
             self.observer.join()
-        self.destroy()
+        if self.tray_icon:
+            self.tray_icon.stop()
+        self.after(0, self.destroy)
 
 
 if __name__ == "__main__":
-    app = ChaosUndoGlowingApp()
+    app = ChaosUndoAppV110()
     app.mainloop()
+
+
 
 
 
